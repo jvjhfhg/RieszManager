@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
 
 from riesz_runner import tools as tools_mod
 from riesz_runner.config import Config
@@ -148,3 +149,66 @@ class NotesMcpAndHttpTest(unittest.IsolatedAsyncioTestCase):
                 text4, err4 = await relay.call("note_delete", id=note_id)
                 self.assertFalse(err4, text4)
                 self.assertEqual(self.app[HUB].notes.list(), [])
+
+    async def test_http_note_update_validation_and_persistence(self):
+        hub = self.app[HUB]
+        events: list[dict] = []
+        original_broadcast = hub.broadcast_global
+
+        async def spy_broadcast(ev: dict) -> None:
+            events.append(ev)
+            await original_broadcast(ev)
+
+        hub.broadcast_global = spy_broadcast  # type: ignore[method-assign]
+        client = TestClient(TestServer(self.app))
+        await client.start_server()
+        self.addAsyncCleanup(client.close)
+        auth = {"Authorization": f"Bearer {self.cfg.token}"}
+
+        unauth = await client.post("/v1/notes/deadbeef/update", json={"content": "x"})
+        self.assertEqual(unauth.status, 401)
+
+        created = await client.post("/v1/notes", json={
+            "sessionId": self.sid, "title": "原标题", "content": "原始内容", "color": "amber",
+        }, headers=auth)
+        self.assertEqual(created.status, 200)
+        note = (await created.json())["note"]
+        nid = note["id"]
+
+        updated = await client.post(f"/v1/notes/{nid}/update", json={
+            "title": "  新标题  ", "content": "  编辑后的内容  ", "color": "sage",
+        }, headers=auth)
+        self.assertEqual(updated.status, 200)
+        saved = (await updated.json())["note"]
+        self.assertEqual(saved["title"], "新标题")
+        self.assertEqual(saved["content"], "编辑后的内容")
+        self.assertEqual(saved["color"], "sage")
+        self.assertEqual(saved["sessionId"], self.sid)
+        self.assertEqual(saved["createdAt"], note["createdAt"])
+        self.assertGreaterEqual(saved["updatedAt"], note["updatedAt"])
+        self.assertEqual(events[-1], {"ev": "notes", "action": "update", "note": saved})
+
+        # Partial update keeps unspecified fields.
+        partial = await client.post(f"/v1/notes/{nid}/update", json={"content": "只改内容"}, headers=auth)
+        self.assertEqual(partial.status, 200)
+        self.assertEqual((await partial.json())["note"]["title"], "新标题")
+        self.assertEqual((await partial.json())["note"]["color"], "sage")
+
+        # Invalid updates are rejected and leave the stored note untouched.
+        for bad in ({"content": "   "}, {"content": "x" * 4001}, {"color": "neon"}, []):
+            resp = await client.post(f"/v1/notes/{nid}/update", json=bad, headers=auth)
+            self.assertEqual(resp.status, 400, bad)
+        self.assertEqual(hub.notes.get(nid)["content"], "只改内容")
+
+        missing = await client.post("/v1/notes/deadbeef/update", json={"content": "x"}, headers=auth)
+        self.assertEqual(missing.status, 400)
+
+        # Reload from notes.json: the edit survives a runner restart.
+        reloaded = Notes(hub)
+        self.assertEqual(reloaded.get(nid)["content"], "只改内容")
+        self.assertEqual(reloaded.get(nid)["title"], "新标题")
+        self.assertEqual(reloaded.get(nid)["color"], "sage")
+
+        deleted = await client.post(f"/v1/notes/{nid}/delete", json={}, headers=auth)
+        self.assertEqual(deleted.status, 200)
+        self.assertIsNone(hub.notes.get(nid))

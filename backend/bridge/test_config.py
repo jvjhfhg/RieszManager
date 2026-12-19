@@ -171,3 +171,28 @@ class DshProviderProxyApiTests(unittest.IsolatedAsyncioTestCase):
         request.assert_awaited_once_with(
             "GET", "/v1/dsh/providers", params=[], json=None, headers={"X-Riesz-From": "web"},
         )
+
+
+class NotesProxyRouteTests(unittest.IsolatedAsyncioTestCase):
+    def test_note_update_and_delete_routes_are_forwarded(self) -> None:
+        self.assertEqual(views._match("POST", "notes/abc123/update"), "/v1/notes/abc123/update")
+        self.assertEqual(views._match("POST", "notes/abc123/delete"), "/v1/notes/abc123/delete")
+        self.assertIsNone(views._match("GET", "notes/abc123/update"))
+        self.assertIsNone(views._match("POST", "notes/abc123/unknown"))
+        self.assertIsNone(views._match("POST", "notes/abc123/extra/update"))
+
+    async def test_note_update_body_is_forwarded(self) -> None:
+        payload = {"note": {"id": "abc123", "content": "已更新"}}
+        request = AsyncMock(return_value=_ProviderPayloadResponse(payload))
+        req = AsyncRequestFactory().post("/api/notes/abc123/update", data={"content": "已更新"}, content_type="application/json")
+        req.user = SimpleNamespace(is_authenticated=True, username="dev")
+        req.auser = AsyncMock(return_value=req.user)
+        req.session = {"_seen": time.time()}
+        with patch.object(runner, "request", new=request):
+            resp = await views.proxy(req, "notes/abc123/update")
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(json.loads(resp.content), payload)
+        request.assert_awaited_once_with(
+            "POST", "/v1/notes/abc123/update", params=[], json={"content": "已更新"}, headers={"X-Riesz-From": "web"},
+        )

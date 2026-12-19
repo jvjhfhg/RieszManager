@@ -3,6 +3,8 @@ import { forwardRef, useCallback, useEffect, useMemo, useRef, useState, type Rea
 import { Virtuoso, type VirtuosoHandle } from "react-virtuoso";
 import type { Item } from "@/api/types";
 import { ItemView } from "./MessageItems";
+import { TurnFoldRowView } from "./TurnFoldRow";
+import { buildTranscriptRows, isTurnFoldRow } from "./turnGroups";
 
 /** Large starting index so prepending older items (even across negative handoff seqs) never hits 0. */
 const START_INDEX = 1_000_000;
@@ -10,6 +12,8 @@ const START_INDEX = 1_000_000;
 interface Props {
   sessionKey: string;
   items: Item[];
+  /** Whether the newest turn is still running (or waiting for permission): kept expanded by default. */
+  turnActive?: boolean;
   hasMore: boolean;
   loadingOlder: boolean;
   resetSeq?: number;
@@ -54,7 +58,7 @@ const COMPONENTS = { List, Header: HeaderSlot, Footer: FooterSlot };
 
 interface IndexTracker {
   sessionKey: string;
-  itemsRef: Item[] | null;
+  itemsRef: readonly { key: string }[] | null;
   keys: string[];
   firstIndex: number;
 }
@@ -64,7 +68,7 @@ interface IndexTracker {
  * rather than `Math.max(0, items[0].seq)`. Clamping negative handoff seqs to 0 or having
  * seq gaps violates Virtuoso's prepend/shift invariant and jumps scroll to the top.
  */
-function nextFirstIndex(tracker: IndexTracker, sessionKey: string, items: Item[]): number {
+function nextFirstIndex(tracker: IndexTracker, sessionKey: string, items: readonly { key: string }[]): number {
   if (tracker.sessionKey === sessionKey && tracker.itemsRef === items) {
     return tracker.firstIndex;
   }
@@ -92,11 +96,29 @@ function nextFirstIndex(tracker: IndexTracker, sessionKey: string, items: Item[]
   return idx;
 }
 
-export function MessageList({ sessionKey, items, hasMore, loadingOlder, resetSeq = 0, onLoadOlder, footer, emptyState }: Props) {
+export function MessageList({ sessionKey, items, turnActive = false, hasMore, loadingOlder, resetSeq = 0, onLoadOlder, footer, emptyState }: Props) {
   const ref = useRef<VirtuosoHandle>(null);
   const [atBottom, setAtBottom] = useState(true);
   const tracker = useRef<IndexTracker>({ sessionKey, itemsRef: null, keys: [], firstIndex: START_INDEX });
-  const firstIndex = nextFirstIndex(tracker.current, sessionKey, items);
+  const rows = useMemo(() => buildTranscriptRows(items, turnActive), [items, turnActive]);
+  const firstIndex = nextFirstIndex(tracker.current, sessionKey, rows);
+
+  // Manual fold choices live above Virtuoso's recycled rows (per session) so neither streaming updates
+  // nor scrolling a turn out of the virtual viewport overrides what the user chose.
+  const [foldChoices, setFoldChoices] = useState<{ sessionKey: string; map: ReadonlyMap<string, boolean> }>(() => ({
+    sessionKey,
+    map: new Map(),
+  }));
+  if (foldChoices.sessionKey !== sessionKey) {
+    setFoldChoices({ sessionKey, map: new Map() });
+  }
+  const toggleFold = useCallback((turnKey: string, open: boolean) => {
+    setFoldChoices((cur) => {
+      const next = new Map(cur.map);
+      next.set(turnKey, open);
+      return { ...cur, map: next };
+    });
+  }, []);
 
   const scrollToBottom = useCallback(() => {
     ref.current?.scrollToIndex({ index: "LAST", align: "end", behavior: "smooth" });
@@ -194,7 +216,7 @@ export function MessageList({ sessionKey, items, hasMore, loadingOlder, resetSeq
     [footer, hasMore, loadingOlder, settle],
   );
 
-  if (!items.length && emptyState) {
+  if (!rows.length && emptyState) {
     return (
       <div className="rz-msg-scroll-empty">
         {emptyState}
@@ -216,12 +238,16 @@ export function MessageList({ sessionKey, items, hasMore, loadingOlder, resetSeq
         key={sessionKey}
         ref={ref}
         className="rz-msg-scroller"
-        data={items}
+        data={rows}
         firstItemIndex={firstIndex}
-        computeItemKey={(_, item) => item.key}
-        itemContent={(_, item) => (
+        computeItemKey={(_, row) => row.key}
+        itemContent={(_, row) => (
           <div className="rz-msg-row">
-            <ItemView item={item} />
+            {isTurnFoldRow(row) ? (
+              <TurnFoldRowView row={row} manualOpen={foldChoices.map.get(row.turnKey) ?? null} onToggle={toggleFold} />
+            ) : (
+              <ItemView item={row} />
+            )}
           </div>
         )}
         followOutput={(bottom) => (bottom && !userScrolling() ? "auto" : false)}

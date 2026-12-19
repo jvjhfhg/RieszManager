@@ -65,7 +65,7 @@ interface NotesStore {
   clearFocus: () => void;
   setMinimized: (minimized: boolean) => void;
   create: (input: NoteInput) => Promise<Note>;
-  update: (id: string, input: Partial<Pick<Note, "title" | "content" | "color">>) => Promise<void>;
+  update: (id: string, input: Partial<Pick<Note, "title" | "content" | "color">>) => Promise<Note>;
   remove: (id: string) => Promise<void>;
   clear: (sessionId?: string) => Promise<void>;
 }
@@ -102,8 +102,14 @@ export const useNotes = create<NotesStore>((set, get) => ({
     return res.note;
   },
   update: async (id, input) => {
-    await api(`notes/${id}/update`, { body: input });
-    await get().load();
+    const res = await api<{ note: Note }>(`notes/${encodeURIComponent(id)}/update`, { body: input });
+    if (res.note) {
+      // The runner sorts by updatedAt desc, so the just-saved note goes to the front.
+      set((s) => ({ items: [res.note, ...s.items.filter((n) => n.id !== id)] }));
+    } else {
+      await get().load();
+    }
+    return res.note;
   },
   remove: async (id) => {
     set((s) => ({ items: s.items.filter((n) => n.id !== id) }));
